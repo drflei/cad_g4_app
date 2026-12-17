@@ -135,6 +135,9 @@ STEP hierarchy mode preserves nested assemblies, repeated components and their
 placements, with tessellated parts. Conversion errors are reported rather than
 silently flattening the geometry; use `--flat` to explicitly request a single mesh.
 
+STL+STEP mode uses STL coordinates as exported, not STEP placements. Unmatched
+STL names are included with a warning; optional centering shifts all meshes together.
+
 ## Examples
 
 ```bash

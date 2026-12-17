@@ -1,11 +1,13 @@
 """Round-trip tests for STEP assembly conversion."""
 import importlib.util
+import itertools
 import math
 from pathlib import Path
 
 import numpy as np
 import pyg4ometry
 import pytest
+import trimesh
 
 
 spec = importlib.util.spec_from_file_location(
@@ -15,7 +17,7 @@ cad = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cad)
 
 
-def _write_step(path, assembly=True, multiple=False):
+def _write_step(path, assembly=True, multiple=False, nested_rotation=False):
     oce = pyg4ometry.pyoce
     app = oce.XCAFApp.XCAFApp_Application.GetApplication()
     doc = app.NewDocument(oce.TCollection.TCollection_ExtendedString("MDTV-CAF"))
@@ -23,7 +25,14 @@ def _write_step(path, assembly=True, multiple=False):
     part = tool.AddShape(oce.BRepPrimAPI.BRepPrimAPI_MakeBox(10., 20., 30.).Shape(), False, True)
     if assembly:
         module = tool.NewShape()
-        tool.AddComponent(module, part, oce.TopLoc.TopLoc_Location())
+        inner = oce.gp.gp_Trsf()
+        if nested_rotation:
+            inner.SetRotation(
+                oce.gp.gp_Ax1(oce.gp.gp_Pnt(0., 0., 0.), oce.gp.gp_Dir(0., 1., 0.)),
+                math.pi / 2,
+            )
+            inner.SetTranslationPart(oce.gp.gp_Vec(4., 3., 2.))
+        tool.AddComponent(module, part, oce.TopLoc.TopLoc_Location(inner))
         root = tool.NewShape()
         tool.AddComponent(root, module, oce.TopLoc.TopLoc_Location())
         transform = oce.gp.gp_Trsf()
@@ -39,6 +48,101 @@ def _write_step(path, assembly=True, multiple=False):
     writer = oce.STEPCAFControl.STEPCAFControl_Writer()
     writer.Transfer(doc)
     writer.WriteFile(str(path))
+
+
+def _write_step_with_open_component(path, include_solid=True):
+    oce = pyg4ometry.pyoce
+    app = oce.XCAFApp.XCAFApp_Application.GetApplication()
+    doc = app.NewDocument(oce.TCollection.TCollection_ExtendedString("MDTV-CAF"))
+    tool = oce.XCAFDoc.XCAFDoc_DocumentTool.ShapeTool(doc.Main())
+    far_box = oce.BRepPrimAPI.BRepPrimAPI_MakeBox(oce.gp.gp_Pnt(1000., 0., 0.), 10., 20., 30.).Shape()
+    faces = oce.TopExp.TopExp_Explorer(far_box, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHAPE)
+    surface = tool.AddShape(faces.Current(), False, True)
+    open_module = tool.NewShape()
+    tool.AddComponent(open_module, surface, oce.TopLoc.TopLoc_Location())
+    root = tool.NewShape()
+    tool.AddComponent(root, open_module, oce.TopLoc.TopLoc_Location())
+    if include_solid:
+        solid = tool.AddShape(oce.BRepPrimAPI.BRepPrimAPI_MakeBox(10., 20., 30.).Shape(), False, True)
+        tool.AddComponent(root, solid, oce.TopLoc.TopLoc_Location())
+    tool.UpdateAssemblies()
+    writer = oce.STEPCAFControl.STEPCAFControl_Writer()
+    writer.Transfer(doc)
+    writer.WriteFile(str(path))
+
+
+def test_solid_extraction_omits_faces_outside_solids():
+    oce = pyg4ometry.pyoce
+    builder = oce.BRep.BRep_Builder()
+    compound = oce.TopoDS.TopoDS_Compound()
+    builder.MakeCompound(compound)
+    builder.Add(compound, oce.BRepPrimAPI.BRepPrimAPI_MakeBox(10., 20., 30.).Shape())
+    far_box = oce.BRepPrimAPI.BRepPrimAPI_MakeBox(oce.gp.gp_Pnt(1000., 0., 0.), 10., 20., 30.).Shape()
+    faces = oce.TopExp.TopExp_Explorer(far_box, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHAPE)
+    builder.Add(compound, faces.Current())
+
+    solids, count = cad._oce_closed_solids(compound)
+    assert count == 1
+    assert oce.pythonHelpers.shapeTopology(solids)["nFace"] == 6
+    assert np.asarray(cad._oce_shape_bbox(solids)) == pytest.approx(
+        np.array([[0., 0., 0.], [10., 20., 30.]])
+    )
+
+
+@pytest.mark.parametrize("hierarchy", [True, False])
+def test_step_skips_open_components_without_affecting_center(tmp_path, caplog, hierarchy):
+    step = tmp_path / "open.step"
+    output = tmp_path / "open.gdml"
+    _write_step_with_open_component(step)
+    cad.convert_step_to_gdml(step, output, center_origin=True, use_hierarchy=hierarchy)
+
+    world = pyg4ometry.gdml.Reader(str(output)).getRegistry().getWorldVolume()
+    assert len(world.daughterVolumes) == 1
+    assert world.daughterVolumes[0].position.eval() == pytest.approx([-5., -10., -15.])
+    half_size = np.array([5.5, 11., 16.5] if hierarchy else [6., 12., 18.])
+    assert np.asarray(world.extent(includeBoundingSolid=True)) == pytest.approx(
+        np.array([-half_size, half_size])
+    )
+    if hierarchy:
+        assert len(world.daughterVolumes[0].logicalVolume.daughterVolumes) == 1
+        assert "contains no closed solids" in caplog.text
+    else:
+        assert "Skipping standalone faces or shells" in caplog.text
+
+
+@pytest.mark.parametrize("hierarchy", [True, False])
+def test_step_with_only_open_components_fails(tmp_path, hierarchy):
+    step = tmp_path / "open_only.step"
+    output = tmp_path / "open_only.gdml"
+    _write_step_with_open_component(step, include_solid=False)
+    with pytest.raises(ValueError, match="no closed solids"):
+        cad.convert_step_to_gdml(step, output, use_hierarchy=hierarchy)
+    assert not output.exists()
+
+
+def test_stl_step_follows_references_and_includes_unmatched_mesh(tmp_path, caplog):
+    step = tmp_path / "assembly.step"
+    output = tmp_path / "assembly.gdml"
+    _write_step(step)
+    cube = trimesh.creation.box(extents=(2., 4., 6.))
+    cube.apply_translation((20., 30., 40.))
+    cube.export(str(tmp_path / "solid.stl"))
+    cube.export(str(tmp_path / "missing.stl"))
+
+    placements = cad._extract_step_placements(step)
+    assert placements["solid"]["tra"] == [0., 0., 0.]
+    cad.convert_stl_to_gdml(tmp_path, step, output, center_origin=False)
+    assert "No STEP name match for STL missing.stl" in caplog.text
+    assert "No STEP name match for STL solid.stl" not in caplog.text
+
+    world = pyg4ometry.gdml.Reader(str(output)).getRegistry().getWorldVolume()
+    assert len(world.daughterVolumes) == 2
+    for pv in world.daughterVolumes:
+        assert pv.position.eval() == pytest.approx([0., 0., 0.])
+        assert pv.rotation.eval() == pytest.approx([0., 0., 0.])
+        assert np.asarray(pv.logicalVolume.extent(includeBoundingSolid=True)) == pytest.approx(
+            np.array([[19., 28., 37.], [21., 32., 43.]])
+        )
 
 
 @pytest.mark.parametrize("center", [False, True])
@@ -62,13 +166,38 @@ def test_nested_repeated_assembly_round_trip(tmp_path, center):
         assert module.type == "assembly"
         assert len(module.daughterVolumes) == 1
         assert module.daughterVolumes[0].logicalVolume.material.name == "G4_Al"
-        extent = world.extent(includeBoundingSolid=False)
-        assert np.asarray(extent) == pytest.approx(
-            np.asarray([[-35, -10, -15], [35, 10, 15]] if center else [[0, 0, 0], [70, 20, 30]])
-        )
+        vertices = np.array(list(itertools.product((0., 10.), (0., 20.), (0., 30.))))
+        copies = []
+        for placement in root.daughterVolumes:
+            rotation = pyg4ometry.transformation.tbxyz2matrix(placement.rotation.eval())
+            copies.append(vertices @ np.linalg.inv(rotation).T + placement.position.eval()
+                          + root_placement.position.eval())
+        vertices = np.concatenate(copies)
+        extent = np.array([vertices.min(axis=0), vertices.max(axis=0)])
+        expected = np.asarray([[-35, -10, -15], [35, 10, 15]] if center else [[0, 0, 0], [70, 20, 30]])
+        assert extent == pytest.approx(expected, abs=1e-10)
         world_bounds = np.asarray(world.extent(includeBoundingSolid=True))
         assert np.all(world_bounds[0] < np.asarray(extent)[0])
         assert np.all(world_bounds[1] > np.asarray(extent)[1])
+
+
+@pytest.mark.parametrize("center", [False, True])
+def test_nested_step_rotations_match_physical_placements(tmp_path, center):
+    step = tmp_path / "rotated.step"
+    output = tmp_path / "rotated.gdml"
+    _write_step(step, nested_rotation=True)
+    reg = cad.convert_step_to_gdml(step, output, center_origin=center)
+    loaded = pyg4ometry.gdml.Reader(str(output)).getRegistry()
+
+    for registry in (reg, loaded):
+        root = registry.getWorldVolume().daughterVolumes[0]
+        outer = max(root.logicalVolume.daughterVolumes, key=lambda pv: pv.position.eval()[0])
+        inner = outer.logicalVolume.daughterVolumes[0]
+        point = np.array([1., 2., 3.])
+        for placement in (inner, outer, root):
+            rotation = pyg4ometry.transformation.tbxyz2matrix(placement.rotation.eval())
+            point = np.linalg.inv(rotation) @ point + placement.position.eval()
+        assert point == pytest.approx(np.array([65., 7., 1.]) + root.position.eval())
 
 
 def test_single_part_and_multiple_roots(tmp_path):
@@ -95,12 +224,19 @@ def test_hierarchy_conversion_does_not_silently_flatten(tmp_path, monkeypatch):
     assert not output.exists()
 
 
-def test_flat_mode_remains_explicit(tmp_path):
+@pytest.mark.parametrize("center", [False, True])
+def test_flat_mode_remains_explicit(tmp_path, center):
     step = tmp_path / "assembly.step"
     output = tmp_path / "flat.gdml"
     _write_step(step)
-    reg = cad.convert_step_to_gdml(step, output, use_hierarchy=False)
-    world = reg.getWorldVolume()
-    assert len(world.daughterVolumes) == 1
-    assert world.daughterVolumes[0].logicalVolume.solid.type == "TessellatedSolid"
-    assert not world.daughterVolumes[0].logicalVolume.daughterVolumes
+    reg = cad.convert_step_to_gdml(step, output, use_hierarchy=False, center_origin=center)
+    loaded = pyg4ometry.gdml.Reader(str(output)).getRegistry()
+    for registry in (reg, loaded):
+        world = registry.getWorldVolume()
+        assert len(world.daughterVolumes) == 1
+        assert world.daughterVolumes[0].logicalVolume.solid.type == "TessellatedSolid"
+        assert not world.daughterVolumes[0].logicalVolume.daughterVolumes
+        bounds = np.asarray(world.extent(includeBoundingSolid=True))
+        geometry = np.asarray(world.extent(includeBoundingSolid=False))
+        assert np.all(bounds[0] < geometry[0])
+        assert np.all(bounds[1] > geometry[1])

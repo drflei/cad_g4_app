@@ -12,7 +12,7 @@ It supports three main workflows:
 
 2. STL+STEP-to-GDML (Mesh Geometry):
    - Uses STL files for mesh data
-   - Extracts placement information from STEP assembly
+   - Matches names against the STEP assembly, using STL coordinates as exported
    - Useful when STEP conversion fails or mesh is preferred
    - Auto-sizes world volume based on geometry bounds
 
@@ -348,6 +348,23 @@ def _matrix_to_euler_xyz_from_rzryrx(m: List[List[float]]) -> List[float]:
     return [rx, ry, rz]
 
 
+def _oce_closed_solids(shape):
+    """Return a compound of the shape's solids, excluding standalone faces and shells."""
+    oce = pyg4ometry.pyoce
+    builder = oce.BRep.BRep_Builder()
+    compound = oce.TopoDS.TopoDS_Compound()
+    builder.MakeCompound(compound)
+    explorer = oce.TopExp.TopExp_Explorer(
+        shape, oce.TopAbs.TopAbs_SOLID, oce.TopAbs.TopAbs_SHAPE
+    )
+    count = 0
+    while explorer.More():
+        builder.Add(compound, explorer.Current())
+        count += 1
+        explorer.Next()
+    return compound, count
+
+
 def _oce_shape_bbox(shape, *, lin_def: float = 0.5, ang_def: float = 0.5) -> Tuple[List[float], List[float]]:
     """Compute bounding box of OpenCASCADE shape by meshing and scanning vertices."""
     pyoce = pyg4ometry.pyoce
@@ -390,7 +407,7 @@ def _oce_shape_bbox(shape, *, lin_def: float = 0.5, ang_def: float = 0.5) -> Tup
 
 
 def _extract_step_placements(step_path: Path) -> Dict[str, Dict]:
-    """Extract part placements from STEP assembly.
+    """Collect STEP component names for identity STL placements.
     
     Returns dict mapping normalized part names to placement info:
     {
@@ -410,45 +427,35 @@ def _extract_step_placements(step_path: Path) -> Dict[str, Dict]:
     if free_shapes.Size() < 1:
         raise RuntimeError(f"No free shapes found in STEP file: {step_path}")
 
-    root = free_shapes.Value(1)
-
-    def label_name(label) -> str:
-        name = pyg4ometry.pyoce.pythonHelpers.get_TDataStd_Name_From_Label(label)
-        return name.strip() if name else ""
-
     placements: Dict[str, Dict] = {}
-    all_occurrences: Dict[str, List[Dict]] = {}
+    seen = set()
 
-    def collect_occurrences(label, parent_loc=None):
-        """Recursively collect all component occurrences."""
-        name = label_name(label)
-        if not name:
+    def collect_occurrences(label):
+        entry = _step_label_entry(label)
+        if entry in seen:
             return
-        
-        keyn = _norm_key(name)
-        if keyn not in all_occurrences:
-            all_occurrences[keyn] = []
-        
-        all_occurrences[keyn].append({"label": label, "parent_loc": parent_loc})
-        
+        seen.add(entry)
+        name = pyg4ometry.pyoce.pythonHelpers.get_TDataStd_Name_From_Label(label)
+        if name and _norm_key(name):
+            placements[_norm_key(name)] = {
+                "type": "identity",
+                "rot": [0.0, 0.0, 0.0],
+                "tra": [0.0, 0.0, 0.0],
+            }
+
+        if st.IsReference(label):
+            referred = pyg4ometry.pyoce.TDF.TDF_Label()
+            st.GetReferredShape(label, referred)
+            if referred.IsNull():
+                raise ValueError(f"Unresolved STEP component at {entry}")
+            collect_occurrences(referred)
         for i in range(1, label.NbChildren() + 1):
             found, child = label.FindChild(i, False)
             if found:
-                collect_occurrences(child, parent_loc)
+                collect_occurrences(child)
 
-    collect_occurrences(root)
-
-    # For STL workflow: all parts use identity transform (already in world coords)
-    for keyn, occs in all_occurrences.items():
-        if not occs:
-            continue
-        
-        placements[keyn] = {
-            "type": "identity",
-            "rot": [0.0, 0.0, 0.0],
-            "tra": [0.0, 0.0, 0.0],
-        }
-
+    for i in range(1, free_shapes.Size() + 1):
+        collect_occurrences(free_shapes.Value(i))
     return placements
 
 
@@ -496,6 +503,15 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
             return definitions[entry]
         active.add(entry)
         name = name_for(label)
+        shape = st.GetShape(label)
+        if shape.IsNull():
+            raise ValueError(f"STEP part {name} has no shape")
+        solids, count = _oce_closed_solids(shape)
+        if not count:
+            logger.warning("Skipping STEP component %s: contains no closed solids", name)
+            active.remove(entry)
+            definitions[entry] = None
+            return None
         if st.IsAssembly(label):
             volume = pyg4ometry.geant4.AssemblyVolume(name, reg)
             for i in range(1, label.NbChildren() + 1):
@@ -505,11 +521,12 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
             if not volume.daughterVolumes:
                 raise ValueError(f"STEP assembly {name} has no components")
         else:
-            shape = st.GetShape(label)
-            if shape.IsNull():
-                raise ValueError(f"STEP part {name} has no shape")
+            topology = oce.pythonHelpers.shapeTopology(shape)
+            solid_topology = oce.pythonHelpers.shapeTopology(solids)
+            if topology["nFace"] > solid_topology["nFace"]:
+                logger.warning("Skipping standalone faces or shells in STEP component %s", name)
             solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
-                f"{name}_solid", shape, reg, linDef=0.5, angDef=0.5
+                f"{name}_solid", solids, reg, linDef=0.5, angDef=0.5
             )
             if solid is None:
                 raise ValueError(f"STEP part {name} has no tessellatable solid")
@@ -526,24 +543,31 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
         if referred.IsNull():
             raise ValueError(f"Unresolved STEP component at {_step_label_entry(label)}")
         volume = definition(referred)
+        if volume is None:
+            return
         transform = st.GetShape(label).Location().Transformation()
         if abs(transform.ScaleFactor() - 1.0) > 1e-12:
             raise ValueError(f"Unsupported STEP component scale at {_step_label_entry(label)}")
         translation = oce.pythonHelpers.gp_XYZ_numpy(transform.TranslationPart())
         _, axis, angle = transform.GetRotation(oce.gp.gp_XYZ(), 0.0)
+        # GDML placement rotations are passive, unlike OpenCASCADE transforms.
         rotation = pyg4ometry.transformation.axisangle2tbxyz(
-            oce.pythonHelpers.gp_XYZ_numpy(axis), angle
+            oce.pythonHelpers.gp_XYZ_numpy(axis), -angle
         )
         pyg4ometry.geant4.PhysicalVolume(
             list(rotation), list(translation), volume, f"{name_for(label)}_pv", parent, reg
         )
 
+    count = 0
     for label in root_labels:
         volume = definition(label)
+        if volume is None:
+            continue
         pyg4ometry.geant4.PhysicalVolume(
             [0, 0, 0], offset, volume, f"{name_for(label)}_root_pv", world_lv, reg
         )
-    return len(root_labels)
+        count += 1
+    return count
 
 
 
@@ -921,10 +945,13 @@ def convert_step_to_gdml(
         print("  - Maintaining assembly structure")
         print("  - Component-by-component tessellation")
         root_labels = [free_shapes.Value(i) for i in range(1, free_shapes.Size() + 1)]
-        bounds = [
-            _oce_shape_bbox(reader.shapeTool.GetShape(label), lin_def=0.5, ang_def=0.5)
-            for label in root_labels
-        ]
+        bounds = []
+        for label in root_labels:
+            solids, count = _oce_closed_solids(reader.shapeTool.GetShape(label))
+            if count:
+                bounds.append(_oce_shape_bbox(solids, lin_def=0.5, ang_def=0.5))
+        if not bounds:
+            raise ValueError("STEP geometry contains no closed solids")
         min_v = [min(bound[0][i] for bound in bounds) for i in range(3)]
         max_v = [max(bound[1][i] for bound in bounds) for i in range(3)]
         center = [(min_v[i] + max_v[i]) / 2.0 for i in range(3)]
@@ -950,19 +977,28 @@ def convert_step_to_gdml(
         print("  - Single unified mesh")
         print("  - Robust for complex assemblies")
         
+        solids, count = _oce_closed_solids(top_shape)
+        if not count:
+            raise ValueError("STEP geometry contains no closed solids")
+        topology = pyg4ometry.pyoce.pythonHelpers.shapeTopology(top_shape)
+        solid_topology = pyg4ometry.pyoce.pythonHelpers.shapeTopology(solids)
+        if topology["nFace"] > solid_topology["nFace"]:
+            logger.warning("Skipping standalone faces or shells in STEP flat conversion")
         cad_solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
             name="cad_solid",
-            shape=top_shape,
+            shape=solids,
             greg=reg,
             linDef=0.5,
             angDef=0.5,
         )
+        if cad_solid is None:
+            raise ValueError("STEP geometry has no tessellatable solid")
         cad_lv = pyg4ometry.geant4.LogicalVolume(cad_solid, cad_material, "cad_lv", reg)
         print(f"✓ Converted to tessellated solid")
 
         # Calculate bounding box for auto-sizing world
         print("\nCalculating geometry bounds...")
-        min_v, max_v = _oce_shape_bbox(top_shape, lin_def=0.5, ang_def=0.5)
+        min_v, max_v = _oce_shape_bbox(solids, lin_def=0.5, ang_def=0.5)
         
         # Add 10% margin
         margin = 0.1
@@ -982,15 +1018,15 @@ def convert_step_to_gdml(
             extra = size[i] * margin
             min_v[i] -= extra
             max_v[i] += extra
-            size[i] += 2 * extra
+            size[i] = 2 * max(abs(min_v[i]), abs(max_v[i]))
         
-        # Create world volume (Box takes half-lengths)
+        # Create world volume with full side lengths.
         # Use unique name for flat fallback to avoid duplicate registration
         world_solid = pyg4ometry.geant4.solid.Box(
             "world_solid_flat",
-            size[0] / 2.0,
-            size[1] / 2.0,
-            size[2] / 2.0,
+            size[0],
+            size[1],
+            size[2],
             reg,
             lunit="mm"
         )
@@ -1147,14 +1183,14 @@ def convert_single_stl_to_gdml(
         extra = size[i] * margin
         min_v[i] -= extra
         max_v[i] += extra
-        size[i] += 2 * extra
+        size[i] = 2 * max(abs(min_v[i]), abs(max_v[i]))
     
-    # Create world box (Box takes half-lengths)
+    # Create world box with full side lengths.
     world_solid = pyg4ometry.geant4.solid.Box(
         "world_solid",
-        size[0] / 2.0,
-        size[1] / 2.0,
-        size[2] / 2.0,
+        size[0],
+        size[1],
+        size[2],
         reg,
         lunit="mm"
     )
@@ -1225,7 +1261,7 @@ def convert_stl_to_gdml(
 
     Args:
         stl_dir: Directory containing STL mesh files
-        step_file: STEP file for placement information
+        step_file: STEP file for component-name matching
         output_file: Path to output GDML file
         center_origin: If True, center geometry at world origin (default: True)
 
@@ -1256,10 +1292,10 @@ def convert_stl_to_gdml(
     world_material = pyg4ometry.geant4.Material(name="G4_AIR", registry=reg)
     part_material = pyg4ometry.geant4.Material(name="G4_Al", registry=reg)
 
-    # Extract placements from STEP
-    print("\nExtracting placements from STEP file...")
+    # Extract component names from STEP
+    print("\nExtracting component names from STEP file...")
     step_placements = _extract_step_placements(step_file)
-    print(f"Found {len(step_placements)} component placements")
+    print(f"Found {len(step_placements)} STEP names")
 
     # Calculate global bounding box first to get center offset
     print("\nCalculating global bounding box...")
@@ -1321,26 +1357,21 @@ def convert_stl_to_gdml(
         })
         print(f"  [{idx+1}/{len(stl_paths)}] {stl_path.name}")
 
-    # Match STL files to STEP placements
-    print("\nMatching STL files to STEP placements...")
+    # Match STL files to STEP names
+    print("\nMatching STL files to STEP names...")
     placements: Dict[int, Tuple[List[float], List[float]]] = {}
-    missing: List[str] = []
-    
     for p in parts:
         matched_key = _find_best_step_match(p["key_norm"], step_placements)
         stp = step_placements.get(matched_key) if matched_key else None
         if stp is None:
-            missing.append(p["path"].name)
+            logger.warning(
+                "No STEP name match for STL %s; using identity placement",
+                p["path"].name,
+            )
+            placements[p["idx"]] = ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0])
         else:
             placements[p["idx"]] = (stp["rot"], stp["tra"])
             print(f"  ✓ {p['path'].name} → {matched_key}")
-
-    if missing:
-        known = sorted(step_placements.keys())
-        raise RuntimeError(
-            f"Missing STEP placement for: {', '.join(missing)}\n"
-            f"Available STEP keys: {known}"
-        )
 
     # Calculate world volume size
     print("\nCalculating world volume size...")
@@ -1359,18 +1390,18 @@ def convert_stl_to_gdml(
     margin = 0.1
     for i in range(3):
         extra = size[i] * margin
-        size[i] += 2 * extra
+        size[i] = 2 * (max(abs(global_min[i]), abs(global_max[i])) + extra)
     
     print(f"  World size: [{size[0]:.1f}, {size[1]:.1f}, {size[2]:.1f}] mm")
     if center_origin:
         print(f"  Applying offset: [{offset[0]:.1f}, {offset[1]:.1f}, {offset[2]:.1f}]")
     
-    # Create world box (Box takes half-lengths)
+    # Create world box with full side lengths.
     world_solid = pyg4ometry.geant4.solid.Box(
         "world_solid",
-        size[0] / 2.0,
-        size[1] / 2.0,
-        size[2] / 2.0,
+        size[0],
+        size[1],
+        size[2],
         reg,
         lunit="mm"
     )

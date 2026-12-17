@@ -75,13 +75,13 @@ Need to convert CAD to GDML?
 │  │
 │  └─ NO → Have multiple STL files?
 │           │
-│           ├─ YES → Have STEP for placements?
+│           ├─ YES → Have STEP for name matching?
 │           │  │
 │           │  ├─ YES → Use STL+STEP mode
 │           │  │        python cad_g4_conv.py --step-file X.STEP --stl-dir STLs/
 │           │  │        ✓ High mesh quality
 │           │  │        ✓ Auto-sized world
-│           │  │        ✓ Assembly structure
+│           │  │        ✓ STL world coordinates retained
 │           │  │
 │           │  └─ NO → Convert STLs individually or get STEP
 │           │
@@ -198,7 +198,7 @@ grep -E "(Total volumes|overlap)" validation.log
 |---------|----------|
 | "No free shapes found" | STEP file corrupt, re-export from CAD |
 | "Hierarchy conversion failed" | Use `--flat` flag |
-| "Missing STEP placement" | Check STL filenames match STEP parts |
+| "No STEP name match for STL" | Check the filename; unmatched meshes are included with a warning |
 | Many overlaps | Try `--flat` or STL+STEP mode |
 | Geometry offset | Check CAD export units and origin |
 | Viewer shows nothing | Check GDML file size, may be empty |

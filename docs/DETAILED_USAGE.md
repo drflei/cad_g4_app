@@ -14,7 +14,7 @@ Converting CAD to GDML/Geant4 requires preparation and deliberate export choices
 
 ### 2. STL+STEP-to-GDML (Mesh Geometry)
 - Uses STL files for high-quality mesh data
-- Extracts placement information from STEP assembly
+- Uses STEP names for matching; STL coordinates are used as exported
 - Auto-sizes world volume based on geometry bounds
 - Fuzzy name matching between STL files and STEP components
 
@@ -49,7 +49,7 @@ python cad_g4_conv.py --step-file CAD_files/HEPI-SiO2/HEPI-SiO2.STEP --flat
 
 ### STL+STEP Mesh Conversion
 ```bash
-# Use STL meshes with STEP placement data
+# Use STL meshes with STEP component names
 python cad_g4_conv.py \
     --step-file CAD_files/Stacked-Trays/Stacked-Trays.STEP \
     --stl-dir CAD_files/Stacked-Trays/STLs
@@ -114,6 +114,7 @@ The tool automatically detects which workflow to use:
 ### STEP-to-GDML Features
 - **Hierarchy preservation**: Maintains parent-child relationships from STEP assembly
 - **Component tessellation**: Converts each part definition to a tessellated solid
+- **Non-solid geometry**: Skips standalone faces and shells with a warning; conversion fails if no solids remain
 - **Repeated placements**: Reuses part and assembly definitions with their STEP transforms
 - **Explicit flat mode**: Hierarchy errors are reported; `--flat` requests a single mesh
 - **Volume renaming**: Replaces spaces with underscores for compatibility
@@ -121,15 +122,15 @@ The tool automatically detects which workflow to use:
 - **Structure tree printing**: Visual hierarchy display
 
 ### STL+STEP Features
-- **Auto-sizing world volume**: Calculates optimal bounding box with 10% margin
-- **Fuzzy name matching**: Robust matching between STL filenames and STEP component names
+- **Auto-sizing world volume**: Encloses the geometry with a 10% margin, including when it is off-center
+- **Fuzzy name matching**: Matches STL filenames to STEP component names; unmatched STLs are included with a warning
 - **Identity transforms**: STL files assumed to be in world coordinates
 - **Centered geometry**: Automatically centers assembly at origin
 - **Batch processing**: Handles multiple STL files efficiently
 
 ### Single STL Features
 - **Ultra-simple workflow**: Just one STL file input
-- **Auto-sizing world volume**: Calculates optimal bounding box with 10% margin
+- **Auto-sizing world volume**: Encloses the mesh with a 10% margin, including when it is off-center
 - **Centered geometry**: Mesh automatically centered at origin
 - **Fast conversion**: No STEP parsing overhead
 - **Perfect for prototyping**: Quick conversion for visualization and testing
@@ -216,8 +217,8 @@ This tool maximizes use of pyg4ometry capabilities:
 ### Issue: "Hierarchy conversion failed"
 **Solution**: Use `--flat` mode for robustness.
 
-### Issue: "Missing STEP placement for STL file"
-**Solution**: Check that STL filenames contain recognizable part names from STEP assembly. The tool uses fuzzy matching but needs some name overlap.
+### Issue: "No STEP name match for STL"
+**Solution**: Check the filename against the STEP component names. Unmatched STLs are still included with identity placements; optional centering shifts all meshes together.
 
 ### Issue: Geometry appears offset or incorrectly sized
 **Solution**: 
