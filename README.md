@@ -131,6 +131,10 @@ See [docs/DETAILED_USAGE.md](docs/DETAILED_USAGE.md) for complete documentation.
 | STL+STEP | `--step-file X.STEP --stl-dir STLs/` | High-quality meshes |
 | Single STL | `--stl-file mesh.stl` | Single meshes, prototyping |
 
+STEP hierarchy mode preserves nested assemblies, repeated components and their
+placements, with tessellated parts. Conversion errors are reported rather than
+silently flattening the geometry; use `--flat` to explicitly request a single mesh.
+
 ## Examples
 
 ```bash
@@ -264,7 +268,7 @@ python cad_g4_conv.py --help
 
 ## Features (short)
 
-- Supports STEP-native conversion (hierarchy + CSG where possible), STL+STEP mesh-based conversion, and single-STL conversions.
+- Supports STEP-native conversion (hierarchy + tessellation), STL+STEP mesh-based conversion, and single-STL conversions.
 - Automatic 10-phase mesh check and repair on all tessellated volumes before GDML export (trimesh + optional pymeshlab).
 - Auto-sized and centered world volume, fuzzy name matching for STL→STEP associations, and overlap diagnostics.
 

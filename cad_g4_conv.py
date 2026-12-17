@@ -6,8 +6,7 @@ It supports three main workflows:
 
 1. STEP-to-GDML (Native Geometry):
    - Maintains assembly hierarchy from STEP file
-   - Converts simple shapes to CSG primitives where possible
-   - Falls back to tessellation for complex shapes
+   - Tessellates component shapes
    - Preserves parent-child relationships
    - Optional flat mode for robustness
 
@@ -26,7 +25,7 @@ It supports three main workflows:
 USAGE EXAMPLES:
 ===============
 
-    # STEP-to-GDML with hierarchy (CSG where possible)
+    # STEP-to-GDML with hierarchy
     python cad_g4_conv.py --step-file CAD_files/HEPI-SiO2/HEPI-SiO2.STEP
     
     # STEP-to-GDML flat mode (single tessellated solid)
@@ -47,7 +46,7 @@ USAGE EXAMPLES:
 FEATURES:
 =========
 - Auto-detection of workflow based on inputs
-- Hierarchy preservation with CSG conversion
+- Hierarchy preservation with component tessellation
 - Overlap checking
 - Auto-sizing world volume
 - Structure tree printing
@@ -63,6 +62,7 @@ import glob
 import io
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -126,7 +126,8 @@ def _print_step_tree(step_path: Path) -> None:
         if st.IsReference(label):
             pyoce = pyg4ometry.pyoce
             referred = pyoce.TDF.TDF_Label()
-            if st.GetReferredShape(label, referred):
+            st.GetReferredShape(label, referred)
+            if not referred.IsNull():
                 return referred
         return None
     
@@ -139,7 +140,7 @@ def _print_step_tree(step_path: Path) -> None:
         name = label_name(label)
         
         # Avoid infinite loops
-        label_id = label.Tag()
+        label_id = _step_label_entry(label)
         if label_id in visited:
             print(f"{prefix}{connector}{name} [Circular Reference]")
             # Record circular reference with path info
@@ -181,7 +182,7 @@ def _print_step_tree(step_path: Path) -> None:
         # If this is a reference, also show what it refers to
         if st.IsReference(label):
             referred = get_referred_label(label)
-            if referred and referred.Tag() not in visited:
+            if referred and _step_label_entry(referred) not in visited:
                 # Add the referred content as a special child
                 children.insert(0, referred)
         
@@ -200,7 +201,7 @@ def _print_step_tree(step_path: Path) -> None:
     def count_components(label, visited=None):
         if visited is None:
             visited = set()
-        label_id = label.Tag()
+        label_id = _step_label_entry(label)
         if label_id in visited:
             return 0
         visited.add(label_id)
@@ -469,91 +470,80 @@ def _find_best_step_match(stl_key_norm: str, step_placements: Dict) -> str | Non
     return None
 
 
-def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_label, reg, cad_material, world_lv, offset=None):
-    """Build hierarchy manually by converting each component separately, avoiding circular refs."""
-    if offset is None:
-        offset = [0.0, 0.0, 0.0]
-    
+def _step_label_entry(label) -> str:
+    entry = pyg4ometry.pyoce.TCollection.TCollection_AsciiString()
+    pyg4ometry.pyoce.TDF.TDF_Tool.Entry(label, entry)
+    return entry.ToCString()
+
+
+def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg, cad_material, world_lv, offset):
+    """Convert STEP definitions once and place each occurrence in its parent."""
     st = reader.shapeTool
-    
-    def label_name(label) -> str:
-        name = pyg4ometry.pyoce.pythonHelpers.get_TDataStd_Name_From_Label(label)
-        name = name.strip() if name else f"part_{label.Tag()}"
-        return name.replace(' ', '_')
-    
-    def get_transform(label):
-        """Extract transformation from label."""
-        # For now, use identity transformation with global offset
-        # TODO: Extract proper transformations from STEP assembly
-        tra = [offset[0], offset[1], offset[2]]
-        rot = [0.0, 0.0, 0.0]
-        return tra, rot
-    
-    def process_label(label, parent_lv, visited=None):
-        """Process a label and its children, avoiding circular references."""
-        if visited is None:
-            visited = set()
-        
-        label_id = label.Tag()
-        
-        # Skip circular references
-        if label_id in visited:
-            print(f"  Skipping circular reference: {label_name(label)} (Tag: {label_id})")
-            return
-        
-        visited.add(label_id)
-        name = label_name(label)
-        
-        # Check if this is a reference or has a shape
-        is_ref = st.IsReference(label)
-        is_assembly = st.IsAssembly(label)
-        
-        try:
+    oce = pyg4ometry.pyoce
+    definitions = {}
+    active = set()
+
+    def name_for(label):
+        name = oce.pythonHelpers.get_TDataStd_Name_From_Label(label) or "part"
+        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "part"
+        return f"cad_{name}_{_step_label_entry(label).replace(':', '_')}"
+
+    def definition(label):
+        entry = _step_label_entry(label)
+        if entry in active:
+            raise ValueError(f"Circular STEP assembly reference at {entry}")
+        if entry in definitions:
+            return definitions[entry]
+        active.add(entry)
+        name = name_for(label)
+        if st.IsAssembly(label):
+            volume = pyg4ometry.geant4.AssemblyVolume(name, reg)
+            for i in range(1, label.NbChildren() + 1):
+                found, child = label.FindChild(i, False)
+                if found:
+                    place_component(child, volume)
+            if not volume.daughterVolumes:
+                raise ValueError(f"STEP assembly {name} has no components")
+        else:
             shape = st.GetShape(label)
-            if shape and not shape.IsNull():
-                # Convert this component's shape to tessellated solid
-                solid_name = f"{name}_solid"
-                lv_name = f"{name}_lv"
-                pv_name = f"{name}_pv"
-                
-                print(f"    Converting {name}...")
-                
-                # Create tessellated solid
-                solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
-                    name=solid_name,
-                    shape=shape,
-                    greg=reg,
-                    linDef=0.5,
-                    angDef=0.5,
-                )
-                
-                # Create logical volume
-                lv = pyg4ometry.geant4.LogicalVolume(solid, cad_material, lv_name, reg)
-                
-                # Get transformation
-                tra, rot = get_transform(label)
-                
-                # Place in parent
-                pyg4ometry.geant4.PhysicalVolume(rot, tra, lv, pv_name, parent_lv, reg)
-        
-        except Exception as e:
-            print(f"  Warning: Could not process {name}: {e}")
-        
-        # Process children
-        for i in range(1, label.NbChildren() + 1):
-            found, child = label.FindChild(i, False)
-            if found:
-                process_label(child, parent_lv, visited)
-    
-    # Process all top-level components
-    component_count = 0
-    for i in range(1, root_label.NbChildren() + 1):
-        found, child = root_label.FindChild(i, False)
-        if found:
-            component_count += 1
-            process_label(child, world_lv)
-    
-    return component_count
+            if shape.IsNull():
+                raise ValueError(f"STEP part {name} has no shape")
+            solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
+                f"{name}_solid", shape, reg, linDef=0.5, angDef=0.5
+            )
+            if solid is None:
+                raise ValueError(f"STEP part {name} has no tessellatable solid")
+            volume = pyg4ometry.geant4.LogicalVolume(solid, cad_material, name, reg)
+        active.remove(entry)
+        definitions[entry] = volume
+        return volume
+
+    def place_component(label, parent):
+        if not st.IsReference(label):
+            raise ValueError(f"Expected STEP component reference at {_step_label_entry(label)}")
+        referred = oce.TDF.TDF_Label()
+        st.GetReferredShape(label, referred)
+        if referred.IsNull():
+            raise ValueError(f"Unresolved STEP component at {_step_label_entry(label)}")
+        volume = definition(referred)
+        transform = st.GetShape(label).Location().Transformation()
+        if abs(transform.ScaleFactor() - 1.0) > 1e-12:
+            raise ValueError(f"Unsupported STEP component scale at {_step_label_entry(label)}")
+        translation = oce.pythonHelpers.gp_XYZ_numpy(transform.TranslationPart())
+        _, axis, angle = transform.GetRotation(oce.gp.gp_XYZ(), 0.0)
+        rotation = pyg4ometry.transformation.axisangle2tbxyz(
+            oce.pythonHelpers.gp_XYZ_numpy(axis), angle
+        )
+        pyg4ometry.geant4.PhysicalVolume(
+            list(rotation), list(translation), volume, f"{name_for(label)}_pv", parent, reg
+        )
+
+    for label in root_labels:
+        volume = definition(label)
+        pyg4ometry.geant4.PhysicalVolume(
+            [0, 0, 0], offset, volume, f"{name_for(label)}_root_pv", world_lv, reg
+        )
+    return len(root_labels)
 
 
 
@@ -911,8 +901,9 @@ def convert_step_to_gdml(
     _print_step_tree(step_file)
     
     reader = pyg4ometry.pyoce.Reader(str(step_file))
-    shape_name = _get_first_free_shape_name(reader)
-    print(f"Top-level CAD shape: {shape_name}")
+    free_shapes = reader.freeShapes()
+    if free_shapes.Size() < 1:
+        raise ValueError(f"No free shapes found in STEP file: {step_file}")
 
     # Create registry and materials
     reg = pyg4ometry.geant4.Registry()
@@ -920,7 +911,6 @@ def convert_step_to_gdml(
     cad_material = pyg4ometry.geant4.Material(name="G4_Al", registry=reg)
 
     # Get the top shape
-    free_shapes = reader.freeShapes()
     top_label = free_shapes.Value(1)
     top_shape = reader.shapeTool.GetShape(top_label)
 
@@ -930,62 +920,30 @@ def convert_step_to_gdml(
         print("\nConverting with hierarchy preservation...")
         print("  - Maintaining assembly structure")
         print("  - Component-by-component tessellation")
-        print("  - Avoiding circular references")
-        
-        try:
-            # Use manual hierarchy building to avoid circular reference issues
-            print("  Building hierarchy manually...")
-            
-            # Calculate world size first
-            min_v, max_v = _oce_shape_bbox(top_shape, lin_def=0.5, ang_def=0.5)
-            margin = 0.1
-            size = [max_v[i] - min_v[i] for i in range(3)]
-            center = [(min_v[i] + max_v[i]) / 2.0 for i in range(3)]
-            offset = [-center[0], -center[1], -center[2]] if center_origin else [0, 0, 0]
-            
-            # Apply centering offset to bounding box for correct world sizing
-            if center_origin:
-                for i in range(3):
-                    min_v[i] += offset[i]
-                    max_v[i] += offset[i]
-            
-            for i in range(3):
-                extra = size[i] * margin
-                min_v[i] -= extra
-                max_v[i] += extra
-                size[i] += 2 * extra
-            
-            # Create world volume
-            world_solid = pyg4ometry.geant4.solid.Box(
-                "world_solid",
-                size[0] / 2.0,
-                size[1] / 2.0,
-                size[2] / 2.0,
-                reg,
-                lunit="mm"
-            )
-            world_lv = pyg4ometry.geant4.LogicalVolume(world_solid, world_material, "world_lv", reg)
-            reg.setWorld(world_lv)
-            
-            # Build components
-            component_count = _build_hierarchy_manually(reader, top_label, reg, cad_material, world_lv, offset=offset)
-            
-            print(f"  Bounding box: [{min_v[0]:.1f}, {min_v[1]:.1f}, {min_v[2]:.1f}] to [{max_v[0]:.1f}, {max_v[1]:.1f}, {max_v[2]:.1f}]")
-            print(f"  World size: [{size[0]:.1f}, {size[1]:.1f}, {size[2]:.1f}] mm")
-            if center_origin:
-                print(f"  Center offset: [{offset[0]:.1f}, {offset[1]:.1f}, {offset[2]:.1f}]")
-            print(f"✓ Conversion successful with {component_count} components")
-            
-            cad_registry = reg
-            result = reg  # For compatibility with code below
-            
-        except Exception as e:
-            import traceback
-            print(f"\n⚠ Hierarchy conversion failed: {type(e).__name__}")
-            print(f"  {str(e)[:200]}")
-            traceback.print_exc()
-            print("  Falling back to flat mode...")
-            use_hierarchy = False
+        root_labels = [free_shapes.Value(i) for i in range(1, free_shapes.Size() + 1)]
+        bounds = [
+            _oce_shape_bbox(reader.shapeTool.GetShape(label), lin_def=0.5, ang_def=0.5)
+            for label in root_labels
+        ]
+        min_v = [min(bound[0][i] for bound in bounds) for i in range(3)]
+        max_v = [max(bound[1][i] for bound in bounds) for i in range(3)]
+        center = [(min_v[i] + max_v[i]) / 2.0 for i in range(3)]
+        offset = [-value for value in center] if center_origin else [0, 0, 0]
+        size = [
+            2.2 * max(abs(min_v[i] + offset[i]), abs(max_v[i] + offset[i]))
+            for i in range(3)
+        ]
+        if any(length <= 0 for length in size):
+            raise ValueError("STEP geometry has an empty bounding box")
+        world_solid = pyg4ometry.geant4.solid.Box("world_solid", *size, reg, lunit="mm")
+        world_lv = pyg4ometry.geant4.LogicalVolume(world_solid, world_material, "world_lv", reg)
+        reg.setWorld(world_lv)
+        component_count = _build_hierarchy_manually(
+            reader, root_labels, reg, cad_material, world_lv, offset
+        )
+        print(f"  World size: [{size[0]:.1f}, {size[1]:.1f}, {size[2]:.1f}] mm")
+        print(f"✓ Conversion successful with {component_count} top-level shapes")
+        cad_registry = reg
     
     if not use_hierarchy:
         print("\nConverting to flat tessellated solid...")

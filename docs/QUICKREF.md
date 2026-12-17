@@ -91,7 +91,7 @@ Need to convert CAD to GDML?
 │                    │  │
 │                    │  ├─ YES → Use default (hierarchy)
 │                    │  │        python cad_g4_conv.py --step-file X.STEP
-│                    │  │        ✓ CSG primitives
+│                    │  │        ✓ Tessellated components
 │                    │  │        ✓ Maintains structure
 │                    │  │        ✓ Efficient geometry
 │                    │  │
@@ -107,12 +107,12 @@ Need to convert CAD to GDML?
 | Aspect | STEP Native | STEP Flat | STL+STEP | Single STL |
 |--------|-------------|-----------|----------|------------|
 | **Input** | STEP file | STEP file | STEP + STL dir | STL file |
-| **Geometry** | CSG + Tessellation | Tessellation only | Mesh (tessellated) | Mesh (tessellated) |
+| **Geometry** | Tessellated components | Tessellation only | Mesh (tessellated) | Mesh (tessellated) |
 | **Hierarchy** | Preserved | Lost | Flat | None |
 | **Speed** | Medium | Fast | Fast | Fastest |
 | **Robustness** | Medium | High | High | Highest |
 | **File Size** | Small-Medium | Medium-Large | Medium-Large | Small |
-| **World Size** | Fixed 5000mm | Fixed 5000mm | Auto-calculated | Auto-calculated |
+| **World Size** | Auto-calculated | Auto-calculated | Auto-calculated | Auto-calculated |
 | **Best For** | Clean assemblies | Complex CAD | When STLs available | Single meshes |
 
 ## Output Comparison
@@ -207,7 +207,7 @@ grep -E "(Total volumes|overlap)" validation.log
 ## pyg4ometry Features Used
 
 ✓ **pyoce.Reader** - STEP file parsing  
-✓ **convert.oce2Geant4()** - Hierarchy conversion with CSG  
+✓ **convert.oceShape_Geant4_Tessellated()** - STEP component tessellation
 ✓ **convert.oceShape_Geant4_Tessellated()** - Robust tessellation  
 ✓ **stl.Reader** - STL mesh loading  
 ✓ **geant4.Registry** - Geometry management  

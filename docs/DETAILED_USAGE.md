@@ -9,8 +9,7 @@ Converting CAD to GDML/Geant4 requires preparation and deliberate export choices
 ### 1. STEP-to-GDML (Native Geometry)
 - Direct STEP file conversion using pyg4ometry's OpenCASCADE backend
 - Maintains assembly hierarchy from STEP file
-- Converts simple shapes to CSG primitives where possible
-- Falls back to tessellation for complex shapes
+- Tessellates component shapes and preserves repeated component placements
 - Optional flat mode for robustness
 
 ### 2. STL+STEP-to-GDML (Mesh Geometry)
@@ -35,7 +34,7 @@ pip install pyg4ometry vtk
 
 ### STEP Native Conversion (Hierarchy Mode)
 ```bash
-# Maintain assembly structure with CSG primitives
+# Maintain assembly structure with tessellated components
 python cad_g4_conv.py --step-file CAD_files/HEPI-SiO2/HEPI-SiO2.STEP
 
 # Custom output file
@@ -114,8 +113,9 @@ The tool automatically detects which workflow to use:
 
 ### STEP-to-GDML Features
 - **Hierarchy preservation**: Maintains parent-child relationships from STEP assembly
-- **CSG conversion**: Converts simple shapes (boxes, cylinders, etc.) to efficient primitives
-- **Tessellation fallback**: Complex shapes automatically tessellated
+- **Component tessellation**: Converts each part definition to a tessellated solid
+- **Repeated placements**: Reuses part and assembly definitions with their STEP transforms
+- **Explicit flat mode**: Hierarchy errors are reported; `--flat` requests a single mesh
 - **Volume renaming**: Replaces spaces with underscores for compatibility
 - **Overlap detection**: Built-in geometry validation
 - **Structure tree printing**: Visual hierarchy display
@@ -158,8 +158,7 @@ This tool maximizes use of pyg4ometry capabilities:
    - Shape manipulation and querying
 
 2. **Conversion Tools** (`pyg4ometry.convert`)
-   - `oce2Geant4()`: Hierarchy-preserving STEP→G4 conversion with CSG
-   - `oceShape_Geant4_Tessellated()`: Robust tessellation fallback
+   - `oceShape_Geant4_Tessellated()`: Tessellates STEP component shapes
 
 3. **Geant4 Geometry** (`pyg4ometry.geant4`)
    - `Registry`: Geometry database management
@@ -180,7 +179,7 @@ This tool maximizes use of pyg4ometry capabilities:
 
 ### When to Use STEP Native Mode
 - You have a well-formed STEP assembly
-- You need efficient CSG primitives
+- You need separate tessellated components
 - Hierarchy preservation is important
 - File size needs to be minimized
 
@@ -269,8 +268,8 @@ python cad_g4_conv.py \
 - **STL mode**: Assumes STL files are exported in world coordinates (identity transform)
 
 ### World Volume Sizing
-- **STEP hierarchy**: Uses default 5000×5000×5000 mm³ box
-- **STEP flat**: Uses default 5000×5000×5000 mm³ box
+- **STEP hierarchy**: Auto-sized to contain all free shapes
+- **STEP flat**: Auto-calculated from the first free shape
 - **STL+STEP**: Auto-calculates from geometry bounds + 10% margin
 
 ### Materials
@@ -279,7 +278,7 @@ python cad_g4_conv.py \
 - Materials can be customized by editing the script
 
 ### Performance
-- **STEP hierarchy**: Moderate (CSG conversion + hierarchy traversal)
+- **STEP hierarchy**: Moderate (component tessellation + hierarchy traversal)
 - **STEP flat**: Fast (single tessellation)
 - **STL+STEP**: Fast (direct mesh loading, no conversion)
 
