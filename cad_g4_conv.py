@@ -483,17 +483,49 @@ def _step_label_entry(label) -> str:
     return entry.ToCString()
 
 
+def _clean_name(text: str, default: str = "part") -> str:
+    """Make a string safe for use inside a GDML name."""
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", text).strip("_") or default
+
+
+class _NameRegistry:
+    """Hand out unique base names, adding _2, _3, ... on repeats."""
+
+    def __init__(self):
+        self._used = set()
+
+    def unique(self, text: str, default: str = "part") -> str:
+        base = _clean_name(text, default)
+        name, n = base, 1
+        while name in self._used:
+            n += 1
+            name = f"{base}_{n}"
+        self._used.add(name)
+        return name
+
+
 def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg, cad_material, world_lv, offset):
     """Convert STEP definitions once and place each occurrence in its parent."""
     st = reader.shapeTool
     oce = pyg4ometry.pyoce
     definitions = {}
+    bases = {}
+    names = _NameRegistry()
+    placed = {}
     active = set()
 
-    def name_for(label):
-        name = oce.pythonHelpers.get_TDataStd_Name_From_Label(label) or "part"
-        name = re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("_") or "part"
-        return f"cad_{name}_{_step_label_entry(label).replace(':', '_')}"
+    def part_name(label):
+        """Name of the part as stored in the STEP file, unique per definition."""
+        entry = _step_label_entry(label)
+        if entry not in bases:
+            bases[entry] = names.unique(oce.pythonHelpers.get_TDataStd_Name_From_Label(label) or "part")
+        return bases[entry]
+
+    def placement_name(parent_name, label):
+        base = part_name(label)
+        key = (parent_name, base)
+        placed[key] = placed.get(key, 0) + 1
+        return f"{parent_name}.{base}_{placed[key]}"
 
     def definition(label):
         entry = _step_label_entry(label)
@@ -502,7 +534,7 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
         if entry in definitions:
             return definitions[entry]
         active.add(entry)
-        name = name_for(label)
+        name = part_name(label)
         shape = st.GetShape(label)
         if shape.IsNull():
             raise ValueError(f"STEP part {name} has no shape")
@@ -513,7 +545,7 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
             definitions[entry] = None
             return None
         if st.IsAssembly(label):
-            volume = pyg4ometry.geant4.AssemblyVolume(name, reg)
+            volume = pyg4ometry.geant4.AssemblyVolume(f"{name}_assy", reg)
             for i in range(1, label.NbChildren() + 1):
                 found, child = label.FindChild(i, False)
                 if found:
@@ -555,7 +587,7 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
             oce.pythonHelpers.gp_XYZ_numpy(axis), -angle
         )
         pyg4ometry.geant4.PhysicalVolume(
-            list(rotation), list(translation), volume, f"{name_for(label)}_pv", parent, reg
+            list(rotation), list(translation), volume, placement_name(parent.name, referred), parent, reg
         )
 
     count = 0
@@ -564,7 +596,7 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
         if volume is None:
             continue
         pyg4ometry.geant4.PhysicalVolume(
-            [0, 0, 0], offset, volume, f"{name_for(label)}_root_pv", world_lv, reg
+            [0, 0, 0], offset, volume, placement_name(world_lv.name, label), world_lv, reg
         )
         count += 1
     return count
@@ -977,6 +1009,7 @@ def convert_step_to_gdml(
         print("  - Single unified mesh")
         print("  - Robust for complex assemblies")
         
+        flat_name = _clean_name(Path(step_file).stem, "step")
         solids, count = _oce_closed_solids(top_shape)
         if not count:
             raise ValueError("STEP geometry contains no closed solids")
@@ -985,7 +1018,7 @@ def convert_step_to_gdml(
         if topology["nFace"] > solid_topology["nFace"]:
             logger.warning("Skipping standalone faces or shells in STEP flat conversion")
         cad_solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
-            name="cad_solid",
+            name=f"{flat_name}_solid",
             shape=solids,
             greg=reg,
             linDef=0.5,
@@ -993,7 +1026,7 @@ def convert_step_to_gdml(
         )
         if cad_solid is None:
             raise ValueError("STEP geometry has no tessellatable solid")
-        cad_lv = pyg4ometry.geant4.LogicalVolume(cad_solid, cad_material, "cad_lv", reg)
+        cad_lv = pyg4ometry.geant4.LogicalVolume(cad_solid, cad_material, flat_name, reg)
         print(f"✓ Converted to tessellated solid")
 
         # Calculate bounding box for auto-sizing world
@@ -1023,21 +1056,21 @@ def convert_step_to_gdml(
         # Create world volume with full side lengths.
         # Use unique name for flat fallback to avoid duplicate registration
         world_solid = pyg4ometry.geant4.solid.Box(
-            "world_solid_flat",
+            "world_solid",
             size[0],
             size[1],
             size[2],
             reg,
             lunit="mm"
         )
-        world_lv = pyg4ometry.geant4.LogicalVolume(world_solid, world_material, "world_lv_flat", reg)
+        world_lv = pyg4ometry.geant4.LogicalVolume(world_solid, world_material, "world_lv", reg)
         
         print(f"  Bounding box: [{min_v[0]:.1f}, {min_v[1]:.1f}, {min_v[2]:.1f}] to [{max_v[0]:.1f}, {max_v[1]:.1f}, {max_v[2]:.1f}]")
         print(f"  World size: [{size[0]:.1f}, {size[1]:.1f}, {size[2]:.1f}] mm")
         if center_origin:
             print(f"  Center offset: [{offset[0]:.1f}, {offset[1]:.1f}, {offset[2]:.1f}]")
         
-        pyg4ometry.geant4.PhysicalVolume([0, 0, 0], offset, cad_lv, "cad_pv", world_lv, reg)
+        pyg4ometry.geant4.PhysicalVolume([0, 0, 0], offset, cad_lv, f"{world_lv.name}.{flat_name}_1", world_lv, reg)
         reg.setWorld(world_lv)
         cad_registry = reg
 
@@ -1140,7 +1173,8 @@ def convert_single_stl_to_gdml(
 
     # Load STL file
     print("\nLoading STL file...")
-    solid_name = f"stl_solid_{stl_file.stem.replace(' ', '_')}"
+    part_name = _clean_name(stl_file.stem, "stl")
+    solid_name = f"{part_name}_solid"
     
     reader = pyg4ometry.stl.Reader(
         filename=str(stl_file),
@@ -1204,12 +1238,12 @@ def convert_single_stl_to_gdml(
     
     # Place mesh in world volume
     print("\nPlacing mesh in world volume...")
-    lv = pyg4ometry.geant4.LogicalVolume(reader.getSolid(), part_material, f"lv_{solid_name}", reg)
+    lv = pyg4ometry.geant4.LogicalVolume(reader.getSolid(), part_material, part_name, reg)
     pyg4ometry.geant4.PhysicalVolume(
         [0, 0, 0],  # no rotation
         offset,      # center the mesh
         lv,
-        f"pv_{stl_file.stem.replace(' ', '_')}",
+        f"{world_lv.name}.{part_name}_1",
         world_lv,
         reg
     )
@@ -1332,10 +1366,12 @@ def convert_stl_to_gdml(
     print("\nLoading STL files...")
     parts: List[Dict] = []
 
+    stl_names = _NameRegistry()
     for idx, stl_path in enumerate(stl_paths):
         key = stl_path.stem.strip().lower()
-        solid_name = f"stl_solid_{idx}_{stl_path.stem.replace(' ', '_')}"
-        pv_name = f"pv_{idx}_{stl_path.stem.replace(' ', '_')}"
+        part_name = stl_names.unique(stl_path.stem, "stl")
+        solid_name = f"{part_name}_solid"
+        pv_name = f"world_lv.{part_name}_1"
 
         # Always load without centering
         reader = pyg4ometry.stl.Reader(
@@ -1354,6 +1390,7 @@ def convert_stl_to_gdml(
             "key_norm": _norm_key(key),
             "solid": solid,
             "pv_name": pv_name,
+            "lv_name": part_name,
         })
         print(f"  [{idx+1}/{len(stl_paths)}] {stl_path.name}")
 
@@ -1410,8 +1447,7 @@ def convert_stl_to_gdml(
     # Place all parts (vertices already centered if center_origin=True)
     print("\nPlacing parts in world volume...")
     for p in parts:
-        solid_name = p["solid"].name
-        lv = pyg4ometry.geant4.LogicalVolume(p["solid"], part_material, f"lv_{solid_name}", reg)
+        lv = pyg4ometry.geant4.LogicalVolume(p["solid"], part_material, p["lv_name"], reg)
         rot, tra = placements[p["idx"]]
         # tra is [0,0,0] for STL+STEP workflow, no additional offset needed
         pyg4ometry.geant4.PhysicalVolume(rot, tra, lv, p["pv_name"], world_lv, reg)

@@ -132,7 +132,7 @@ Total: 10 volumes
 ### STEP Flat
 ```
 world_lv [Box]
-└── cad_lv [TessellatedSolid]
+└── <step file name> [TessellatedSolid]
 
 Total: 2 volumes
 ```

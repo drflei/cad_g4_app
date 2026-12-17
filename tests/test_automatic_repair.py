@@ -73,7 +73,7 @@ def test_watertight_mesh_after_automatic_repair(tmp_path):
     # Check that tessellated solids are watertight after repair
     found_repaired = False
     for sname, solid in reg.solidDict.items():
-        if 'stl_solid' in sname:
+        if sname.endswith('_solid') and sname != 'world_solid':
             # Inspect mesh to verify it's watertight
             try:
                 m = solid.mesh()
