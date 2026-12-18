@@ -139,7 +139,13 @@ For STEP parts containing standalone shells, `--approximate-open-shells` attempt
 to close them and falls back to a convex hull when needed. This is opt-in because
 hulls can fill holes or change dimensions and produce overlapping geometry. The
 log identifies approximated and skipped shells; standalone faces are skipped.
-Inspect the resulting geometry before using it for simulation.
+After export, Geant4 automatically checks the original world and its placements
+for overlaps (5,000 sampled points per placement, 0.001 mm tolerance). This
+requires the optional `geant4_pybind` dependency (`pip install cad-g4-conv[overlap]`).
+Overlap warnings include the affected placements; the GDML is retained even if
+overlaps are found. If the checker cannot run, conversion reports an error after
+saving the GDML. Sampling cannot prove that geometry is overlap-free, so inspect
+the resulting geometry before simulation.
 
 STL+STEP mode uses STL coordinates as exported, not STEP placements. Unmatched
 STL names are included with a warning; optional centering shifts all meshes together.

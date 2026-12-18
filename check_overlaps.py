@@ -287,8 +287,43 @@ def check_volume_overlaps(logical_volume, resolution, tolerance, verbose, overla
     return overlap_found
 
 
+def check_original_world(gdml_file, resolution=5000, tolerance=0.001):
+    """Run Geant4's placement checks without changing the imported world."""
+    parser = G4GDMLParser()
+    parser.Read(str(gdml_file), False)
+    world = parser.GetWorldVolume()
+    if world is None:
+        raise ValueError(f"No world volume in {gdml_file}")
+
+    checked = set()
+    overlaps = []
+
+    def visit(logical):
+        if logical in checked:
+            return
+        checked.add(logical)
+        for i in range(logical.GetNoDaughters()):
+            placement = logical.GetDaughter(i)
+            if placement.CheckOverlaps(resolution, tolerance, True, 10):
+                overlaps.append(placement.GetName())
+            visit(placement.GetLogicalVolume())
+
+    print(f"Checking exported geometry with {resolution} points per placement, "
+          f"tolerance {tolerance} mm (original world).", flush=True)
+    visit(world.GetLogicalVolume())
+    if overlaps:
+        print(f"Geant4 detected overlaps in {len(overlaps)} placement(s): "
+              + ", ".join(overlaps), flush=True)
+    else:
+        print("Geant4 detected no overlaps in the sampled points.", flush=True)
+    return not overlaps
+
+
 def main():
     """Main entry point."""
+    if len(sys.argv) == 3 and sys.argv[1] == "--original-world":
+        success = check_original_world(sys.argv[2])
+        sys.exit(0 if success else 3)
     if len(sys.argv) < 2:
         print("Usage: python check_overlaps.py <gdml_file> [resolution] [tolerance] [world_size_m]")
         print("\nExample:")

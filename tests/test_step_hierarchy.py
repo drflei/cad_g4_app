@@ -136,7 +136,7 @@ def _write_step_with_shells(path):
 
 
 @pytest.mark.parametrize("hierarchy", [True, False])
-def test_step_shell_approximations_are_opt_in_and_round_trip(tmp_path, caplog, hierarchy):
+def test_step_shell_approximations_are_opt_in_and_round_trip(tmp_path, caplog, monkeypatch, hierarchy):
     step = tmp_path / "shells.step"
     output = tmp_path / "shells.gdml"
     _write_step_with_shells(step)
@@ -144,15 +144,77 @@ def test_step_shell_approximations_are_opt_in_and_round_trip(tmp_path, caplog, h
         cad.convert_step_to_gdml(step, output, use_hierarchy=hierarchy)
     assert not output.exists()
 
+    checked = []
+    monkeypatch.setattr(cad, "_check_repaired_geometry_overlaps",
+                        lambda path: checked.append((path, path.exists())))
     registry = cad.convert_step_to_gdml(
         step, output, use_hierarchy=hierarchy, approximate_open_shells=True, center_origin=True
     )
+    assert checked == [(output, True)]
     assert "1 convex hull approximations" in caplog.text
     for reg in (registry, pyg4ometry.gdml.Reader(str(output)).getRegistry()):
         world = reg.getWorldVolume()
         assert np.asarray(world.extent(includeBoundingSolid=False)) == pytest.approx(
             np.array([[-20., -10., -15.], [20., 10., 15.]]), abs=1e-6
         )
+
+
+def test_failed_automatic_overlap_check_reports_saved_geometry(tmp_path, monkeypatch):
+    import subprocess
+
+    output = tmp_path / "geometry.gdml"
+    output.write_text("saved")
+    monkeypatch.setattr(
+        cad.subprocess, "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args[0], 1, "", "missing dependency"),
+    )
+    with pytest.raises(RuntimeError, match="geometry was saved"):
+        cad._check_repaired_geometry_overlaps(output)
+    assert output.read_text() == "saved"
+
+
+def test_shell_conversion_runs_real_geant4_check(tmp_path, caplog):
+    import logging
+
+    if importlib.util.find_spec("geant4_pybind") is None:
+        pytest.skip("geant4_pybind is not installed")
+    step = tmp_path / "shells.step"
+    output = tmp_path / "shells.gdml"
+    _write_step_with_shells(step)
+    caplog.set_level(logging.INFO, logger="cad_g4_conv_mod")
+    cad.convert_step_to_gdml(step, output, approximate_open_shells=True)
+    assert output.exists()
+    assert "Geant4 detected no overlaps in the sampled points" in caplog.text
+
+
+@pytest.mark.parametrize("case", ["clean", "sibling", "world"])
+def test_geant4_overlap_checker_uses_exported_world(tmp_path, caplog, case):
+    if importlib.util.find_spec("geant4_pybind") is None:
+        pytest.skip("geant4_pybind is not installed")
+    g4 = pyg4ometry.geant4
+    registry = g4.Registry()
+    world = g4.LogicalVolume(g4.solid.Box("world_s", 40, 40, 40, registry),
+                             "G4_AIR", "world", registry)
+    child = g4.LogicalVolume(g4.solid.Box("child_s", 10, 10, 10, registry),
+                             "G4_Al", "child", registry)
+    g4.PhysicalVolume([0, 0, 0], [0, 0, 0], child, "first", world, registry)
+    position = {"clean": 12, "sibling": 5, "world": 25}[case]
+    g4.PhysicalVolume([0, 0, 0], [position, 0, 0], child, "second", world, registry)
+    registry.setWorld(world)
+    path = tmp_path / "geometry.gdml"
+    writer = pyg4ometry.gdml.Writer()
+    writer.addDetector(registry)
+    writer.write(str(path))
+
+    cad._check_repaired_geometry_overlaps(path)
+    if case == "sibling":
+        assert "Geant4 found overlaps" in caplog.text
+        assert "first" in caplog.text and "second" in caplog.text
+    elif case == "world":
+        assert "Geant4 found overlaps" in caplog.text
+        assert "mother volume" in caplog.text.lower()
+    else:
+        assert "Geant4 found overlaps" not in caplog.text
 
 
 @pytest.mark.parametrize("hierarchy", [True, False])

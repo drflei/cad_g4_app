@@ -63,6 +63,8 @@ import io
 import logging
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -91,6 +93,27 @@ def configure_logging(logfile: str | None = None, level: str = "INFO") -> None:
 
 
 logger = logging.getLogger(__name__)
+
+
+def _check_repaired_geometry_overlaps(output_file):
+    """Run Geant4 in a separate process on the exported, unmodified world."""
+    checker = Path(__file__).with_name("check_overlaps.py")
+    result = subprocess.run(
+        [sys.executable, str(checker), "--original-world", str(output_file)],
+        capture_output=True, text=True, check=False,
+    )
+    if result.stdout.strip():
+        log_output = logger.info if result.returncode == 0 else logger.warning
+        log_output("Geant4 overlap check output:\n%s", result.stdout.rstrip())
+    if result.stderr.strip():
+        logger.warning("Geant4 overlap check diagnostics:\n%s", result.stderr.rstrip())
+    if result.returncode == 3:
+        logger.warning("Geant4 found overlaps in the exported geometry; inspect before simulation.")
+    elif result.returncode != 0:
+        raise RuntimeError(
+            f"Geant4 overlap check failed (exit {result.returncode}); geometry was saved to "
+            f"{output_file}. Check the diagnostics above (geant4_pybind is required)."
+        )
 
 
 def _get_first_free_shape_name(reader: pyg4ometry.pyoce.Reader) -> str:
@@ -1068,7 +1091,7 @@ def convert_step_to_gdml(
         use_hierarchy: If True, maintain assembly hierarchy; if False, use flat tessellation
         check_overlaps: If True, perform geometry overlap checking
         center_origin: If True, center geometry at world origin
-        approximate_open_shells: Repair standalone shells or replace them with convex hulls
+        approximate_open_shells: Repair or approximate standalone shells and check the exported geometry with Geant4
     
     Returns:
         pyg4ometry Registry containing the geometry
@@ -1273,6 +1296,9 @@ def convert_step_to_gdml(
     writer.addDetector(cad_registry)
     writer.write(str(output_file))
     print(f"✓ GDML export complete\n")
+
+    if approximate_open_shells:
+        _check_repaired_geometry_overlaps(output_file)
 
     return cad_registry
 
@@ -1706,7 +1732,7 @@ EXAMPLES:
     parser.add_argument(
         "--approximate-open-shells",
         action="store_true",
-        help="Repair standalone STEP shells or replace them with convex hulls; may alter geometry",
+        help="Repair/approximate standalone STEP shells and run a Geant4 overlap check (requires geant4_pybind)",
     )
     parser.add_argument(
         "--check-overlaps",
