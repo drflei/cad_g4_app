@@ -89,6 +89,72 @@ def test_solid_extraction_omits_faces_outside_solids():
     )
 
 
+def test_shell_approximation_preserves_solids_and_reports_standalone_faces():
+    oce = pyg4ometry.pyoce
+    builder = oce.BRep.BRep_Builder()
+    compound = oce.TopoDS.TopoDS_Compound()
+    builder.MakeCompound(compound)
+    builder.Add(compound, oce.BRepPrimAPI.BRepPrimAPI_MakeBox(10., 20., 30.).Shape())
+    far_box = oce.BRepPrimAPI.BRepPrimAPI_MakeBox(oce.gp.gp_Pnt(1000., 0., 0.), 10., 20., 30.).Shape()
+    faces = oce.TopExp.TopExp_Explorer(far_box, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHAPE)
+    builder.Add(compound, faces.Current())
+
+    _, count, bounds, meshes, report = cad._oce_approximate_open_shells(compound)
+    assert count == 1
+    assert not meshes
+    assert report["standalone_faces"] == 1
+    assert np.asarray(cad._oce_shape_bbox(bounds)) == pytest.approx(
+        np.array([[0., 0., 0.], [10., 20., 30.]])
+    )
+
+
+def _write_step_with_shells(path):
+    oce = pyg4ometry.pyoce
+    app = oce.XCAFApp.XCAFApp_Application.GetApplication()
+    doc = app.NewDocument(oce.TCollection.TCollection_ExtendedString("MDTV-CAF"))
+    tool = oce.XCAFDoc.XCAFDoc_DocumentTool.ShapeTool(doc.Main())
+    builder = oce.BRep.BRep_Builder()
+    compound = oce.TopoDS.TopoDS_Compound()
+    builder.MakeCompound(compound)
+    closed_box = oce.BRepPrimAPI.BRepPrimAPI_MakeBox(10., 20., 30.).Shape()
+    shells = oce.TopExp.TopExp_Explorer(closed_box, oce.TopAbs.TopAbs_SHELL, oce.TopAbs.TopAbs_SHAPE)
+    builder.Add(compound, shells.Current())
+    open_box = oce.BRepPrimAPI.BRepPrimAPI_MakeBox(
+        oce.gp.gp_Pnt(30., 0., 0.), 10., 20., 30.
+    ).Shape()
+    faces = oce.TopExp.TopExp_Explorer(open_box, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHAPE)
+    sewing = oce.BRepBuilder.BRepBuilderAPI_Sewing(1e-6, True, True, True, False)
+    for _ in range(3):
+        sewing.Add(faces.Current())
+        faces.Next()
+    sewing.Perform(oce.Message.Message_ProgressRange())
+    builder.Add(compound, sewing.SewedShape())
+    tool.AddShape(compound, False, True)
+    writer = oce.STEPCAFControl.STEPCAFControl_Writer()
+    writer.Transfer(doc)
+    writer.WriteFile(str(path))
+
+
+@pytest.mark.parametrize("hierarchy", [True, False])
+def test_step_shell_approximations_are_opt_in_and_round_trip(tmp_path, caplog, hierarchy):
+    step = tmp_path / "shells.step"
+    output = tmp_path / "shells.gdml"
+    _write_step_with_shells(step)
+    with pytest.raises(ValueError, match="no closed solids"):
+        cad.convert_step_to_gdml(step, output, use_hierarchy=hierarchy)
+    assert not output.exists()
+
+    registry = cad.convert_step_to_gdml(
+        step, output, use_hierarchy=hierarchy, approximate_open_shells=True, center_origin=True
+    )
+    assert "1 convex hull approximations" in caplog.text
+    for reg in (registry, pyg4ometry.gdml.Reader(str(output)).getRegistry()):
+        world = reg.getWorldVolume()
+        assert np.asarray(world.extent(includeBoundingSolid=False)) == pytest.approx(
+            np.array([[-20., -10., -15.], [20., 10., 15.]]), abs=1e-6
+        )
+
+
 @pytest.mark.parametrize("hierarchy", [True, False])
 def test_step_skips_open_components_without_affecting_center(tmp_path, caplog, hierarchy):
     step = tmp_path / "open.step"

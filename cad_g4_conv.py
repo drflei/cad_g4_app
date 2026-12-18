@@ -365,6 +365,109 @@ def _oce_closed_solids(shape):
     return compound, count
 
 
+def _oce_approximate_open_shells(shape):
+    """Extract solids and separately triangulate standalone shells for approximation."""
+    import trimesh
+    from scipy.spatial import QhullError
+
+    oce = pyg4ometry.pyoce
+    solids, count = _oce_closed_solids(shape)
+    builder = oce.BRep.BRep_Builder()
+    bounds_shape = oce.TopoDS.TopoDS_Compound()
+    builder.MakeCompound(bounds_shape)
+    builder.Add(bounds_shape, solids)
+    meshes = []
+    counts = {"closed": 0, "repaired": 0, "approximated": 0, "hull_shells": [],
+              "skipped": [], "standalone_faces": 0}
+    standalone = oce.TopExp.TopExp_Explorer(
+        shape, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHELL
+    )
+    while standalone.More():
+        counts["standalone_faces"] += 1
+        standalone.Next()
+    shells = oce.TopExp.TopExp_Explorer(
+        shape, oce.TopAbs.TopAbs_SHELL, oce.TopAbs.TopAbs_SOLID
+    )
+    index = 0
+    while shells.More():
+        index += 1
+        shell = shells.Current()
+        oce.BRepMesh.BRepMesh_IncrementalMesh(shell, 0.5, False, 0.5, True)
+        faces = oce.TopExp.TopExp_Explorer(shell, oce.TopAbs.TopAbs_FACE, oce.TopAbs.TopAbs_SHAPE)
+        vertices, triangles = [], []
+        complete = True
+        while faces.More():
+            face = faces.Current()
+            location = oce.TopLoc.TopLoc_Location()
+            triangulation = oce.BRep.BRep_Tool.Triangulation(
+                oce.TopoDS.TopoDSClass.Face(face), location, 0
+            )
+            if triangulation is None:
+                complete = False
+                break
+            base = len(vertices)
+            transform = location.Transformation()
+            for i in range(1, triangulation.NbNodes() + 1):
+                node = triangulation.Node(i)
+                point = oce.gp.gp_Pnt(node.X(), node.Y(), node.Z())
+                point.Transform(transform)
+                vertices.append([point.X(), point.Y(), point.Z()])
+            for i in range(1, triangulation.NbTriangles() + 1):
+                triangle = [base + vertex - 1 for vertex in triangulation.Triangle(i).Get()]
+                if face.Orientation() == oce.TopAbs.TopAbs_REVERSED:
+                    triangle[0], triangle[1] = triangle[1], triangle[0]
+                triangles.append(triangle)
+            faces.Next()
+        if not complete or not triangles:
+            counts["skipped"].append(index)
+            shells.Next()
+            continue
+        mesh = trimesh.Trimesh(vertices=vertices, faces=triangles, process=True)
+        initially_closed = mesh.is_watertight
+        trimesh.repair.fix_normals(mesh, multibody=True)
+        if not initially_closed:
+            trimesh.repair.fill_holes(mesh)
+        if mesh.is_volume:
+            kind = "closed" if initially_closed else "repaired"
+        else:
+            try:
+                mesh = mesh.convex_hull
+            except (QhullError, ValueError):
+                counts["skipped"].append(index)
+                shells.Next()
+                continue
+            if not mesh.is_volume:
+                counts["skipped"].append(index)
+                shells.Next()
+                continue
+            kind = "approximated"
+        counts[kind] += 1
+        if kind == "approximated":
+            counts["hull_shells"].append(index)
+        meshes.append(mesh)
+        builder.Add(bounds_shape, shell)
+        shells.Next()
+    return solids, count, bounds_shape, meshes, counts
+
+
+def _oce_tessellate_parts(name, solids, solid_count, meshes, registry):
+    if solid_count:
+        result = pyg4ometry.convert.oceShape_Geant4_Tessellated(
+            name, solids, registry, linDef=0.5, angDef=0.5
+        )
+        if result is None:
+            raise ValueError(f"STEP part {name} has no tessellatable solid")
+    else:
+        result = pyg4ometry.geant4.solid.TessellatedSolid(name, None, registry)
+    for mesh in meshes:
+        offset = len(result.meshtess[0])
+        for vertex in mesh.vertices:
+            result.addVertex(vertex.tolist())
+        for triangle in mesh.faces:
+            result.addTriangle((triangle + offset).tolist())
+    return result
+
+
 def _oce_shape_bbox(shape, *, lin_def: float = 0.5, ang_def: float = 0.5) -> Tuple[List[float], List[float]]:
     """Compute bounding box of OpenCASCADE shape by meshing and scanning vertices."""
     pyoce = pyg4ometry.pyoce
@@ -504,7 +607,8 @@ class _NameRegistry:
         return name
 
 
-def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg, cad_material, world_lv, offset):
+def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg, cad_material, world_lv, offset,
+                              approximate_open_shells=False):
     """Convert STEP definitions once and place each occurrence in its parent."""
     st = reader.shapeTool
     oce = pyg4ometry.pyoce
@@ -538,12 +642,13 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
         shape = st.GetShape(label)
         if shape.IsNull():
             raise ValueError(f"STEP part {name} has no shape")
-        solids, count = _oce_closed_solids(shape)
-        if not count:
-            logger.warning("Skipping STEP component %s: contains no closed solids", name)
-            active.remove(entry)
-            definitions[entry] = None
-            return None
+        if not approximate_open_shells:
+            solids, count = _oce_closed_solids(shape)
+            if not count:
+                logger.warning("Skipping STEP component %s: contains no closed solids", name)
+                active.remove(entry)
+                definitions[entry] = None
+                return None
         if st.IsAssembly(label):
             volume = pyg4ometry.geant4.AssemblyVolume(f"{name}_assy", reg)
             for i in range(1, label.NbChildren() + 1):
@@ -551,17 +656,37 @@ def _build_hierarchy_manually(reader: pyg4ometry.pyoce.Reader, root_labels, reg,
                 if found:
                     place_component(child, volume)
             if not volume.daughterVolumes:
-                raise ValueError(f"STEP assembly {name} has no components")
+                logger.warning("Skipping STEP component %s: contains no closed solids", name)
+                del reg.logicalVolumeDict[volume.name]
+                del reg.assemblyVolumeDict[volume.name]
+                del reg.logicalVolumeNameCount[volume.name]
+                del reg.assemblyVolumeNameCount[volume.name]
+                reg.volumeTypeCountDict["logicalVolume"] -= 1
+                active.remove(entry)
+                definitions[entry] = None
+                return None
         else:
-            topology = oce.pythonHelpers.shapeTopology(shape)
-            solid_topology = oce.pythonHelpers.shapeTopology(solids)
-            if topology["nFace"] > solid_topology["nFace"]:
-                logger.warning("Skipping standalone faces or shells in STEP component %s", name)
-            solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
-                f"{name}_solid", solids, reg, linDef=0.5, angDef=0.5
-            )
-            if solid is None:
-                raise ValueError(f"STEP part {name} has no tessellatable solid")
+            if approximate_open_shells:
+                solids, count, _, meshes, report = _oce_approximate_open_shells(shape)
+                if meshes or report["skipped"] or report["standalone_faces"]:
+                    logger.warning(
+                        "STEP component %s shells: %d closed, %d repaired, %d convex hull approximations %s, "
+                        "skipped shells %s; skipped %d standalone faces",
+                        name, report["closed"], report["repaired"], report["approximated"],
+                        report["hull_shells"], report["skipped"], report["standalone_faces"]
+                    )
+            else:
+                meshes = []
+                topology = oce.pythonHelpers.shapeTopology(shape)
+                solid_topology = oce.pythonHelpers.shapeTopology(solids)
+                if count and topology["nFace"] > solid_topology["nFace"]:
+                    logger.warning("Skipping standalone faces or shells in STEP component %s", name)
+            if not count and not meshes:
+                logger.warning("Skipping STEP component %s: contains no closed solids", name)
+                active.remove(entry)
+                definitions[entry] = None
+                return None
+            solid = _oce_tessellate_parts(f"{name}_solid", solids, count, meshes, reg)
             volume = pyg4ometry.geant4.LogicalVolume(solid, cad_material, name, reg)
         active.remove(entry)
         definitions[entry] = volume
@@ -933,6 +1058,7 @@ def convert_step_to_gdml(
     use_hierarchy: bool = True,
     check_overlaps: bool = False,
     center_origin: bool = False,
+    approximate_open_shells: bool = False,
 ) -> pyg4ometry.geant4.Registry:
     """Convert STEP file directly to GDML using pyg4ometry.
     
@@ -942,6 +1068,7 @@ def convert_step_to_gdml(
         use_hierarchy: If True, maintain assembly hierarchy; if False, use flat tessellation
         check_overlaps: If True, perform geometry overlap checking
         center_origin: If True, center geometry at world origin
+        approximate_open_shells: Repair standalone shells or replace them with convex hulls
     
     Returns:
         pyg4ometry Registry containing the geometry
@@ -979,9 +1106,14 @@ def convert_step_to_gdml(
         root_labels = [free_shapes.Value(i) for i in range(1, free_shapes.Size() + 1)]
         bounds = []
         for label in root_labels:
-            solids, count = _oce_closed_solids(reader.shapeTool.GetShape(label))
-            if count:
-                bounds.append(_oce_shape_bbox(solids, lin_def=0.5, ang_def=0.5))
+            shape = reader.shapeTool.GetShape(label)
+            if approximate_open_shells:
+                solids, count, bound_shape, meshes, _ = _oce_approximate_open_shells(shape)
+            else:
+                solids, count = _oce_closed_solids(shape)
+                bound_shape, meshes = solids, []
+            if count or meshes:
+                bounds.append(_oce_shape_bbox(bound_shape, lin_def=0.5, ang_def=0.5))
         if not bounds:
             raise ValueError("STEP geometry contains no closed solids")
         min_v = [min(bound[0][i] for bound in bounds) for i in range(3)]
@@ -998,7 +1130,8 @@ def convert_step_to_gdml(
         world_lv = pyg4ometry.geant4.LogicalVolume(world_solid, world_material, "world_lv", reg)
         reg.setWorld(world_lv)
         component_count = _build_hierarchy_manually(
-            reader, root_labels, reg, cad_material, world_lv, offset
+            reader, root_labels, reg, cad_material, world_lv, offset,
+            approximate_open_shells=approximate_open_shells
         )
         print(f"  World size: [{size[0]:.1f}, {size[1]:.1f}, {size[2]:.1f}] mm")
         print(f"✓ Conversion successful with {component_count} top-level shapes")
@@ -1010,28 +1143,30 @@ def convert_step_to_gdml(
         print("  - Robust for complex assemblies")
         
         flat_name = _clean_name(Path(step_file).stem, "step")
-        solids, count = _oce_closed_solids(top_shape)
-        if not count:
+        if approximate_open_shells:
+            solids, count, bound_shape, meshes, report = _oce_approximate_open_shells(top_shape)
+            logger.warning(
+                "STEP flat conversion shells: %d closed, %d repaired, %d convex hull approximations %s, "
+                "skipped shells %s; skipped %d standalone faces",
+                report["closed"], report["repaired"], report["approximated"], report["hull_shells"],
+                report["skipped"], report["standalone_faces"]
+            )
+        else:
+            solids, count = _oce_closed_solids(top_shape)
+            bound_shape, meshes = solids, []
+        if not count and not meshes:
             raise ValueError("STEP geometry contains no closed solids")
         topology = pyg4ometry.pyoce.pythonHelpers.shapeTopology(top_shape)
         solid_topology = pyg4ometry.pyoce.pythonHelpers.shapeTopology(solids)
-        if topology["nFace"] > solid_topology["nFace"]:
+        if not approximate_open_shells and topology["nFace"] > solid_topology["nFace"]:
             logger.warning("Skipping standalone faces or shells in STEP flat conversion")
-        cad_solid = pyg4ometry.convert.oceShape_Geant4_Tessellated(
-            name=f"{flat_name}_solid",
-            shape=solids,
-            greg=reg,
-            linDef=0.5,
-            angDef=0.5,
-        )
-        if cad_solid is None:
-            raise ValueError("STEP geometry has no tessellatable solid")
+        cad_solid = _oce_tessellate_parts(f"{flat_name}_solid", solids, count, meshes, reg)
         cad_lv = pyg4ometry.geant4.LogicalVolume(cad_solid, cad_material, flat_name, reg)
         print(f"✓ Converted to tessellated solid")
 
         # Calculate bounding box for auto-sizing world
         print("\nCalculating geometry bounds...")
-        min_v, max_v = _oce_shape_bbox(solids, lin_def=0.5, ang_def=0.5)
+        min_v, max_v = _oce_shape_bbox(bound_shape, lin_def=0.5, ang_def=0.5)
         
         # Add 10% margin
         margin = 0.1
@@ -1569,6 +1704,11 @@ EXAMPLES:
         help="Use flat tessellated mode instead of hierarchy (STEP-only workflow)",
     )
     parser.add_argument(
+        "--approximate-open-shells",
+        action="store_true",
+        help="Repair standalone STEP shells or replace them with convex hulls; may alter geometry",
+    )
+    parser.add_argument(
         "--check-overlaps",
         action="store_true",
         help="Perform geometry overlap checking (STEP-only workflow)",
@@ -1608,6 +1748,9 @@ EXAMPLES:
     
     if args.stl_file and args.step_file:
         print("Error: Cannot use both --stl-file and --step-file. Use --stl-dir for STL+STEP workflow.")
+        return 1
+    if args.approximate_open_shells and (args.stl_file or args.stl_dir):
+        print("Error: --approximate-open-shells is only supported for STEP-to-GDML conversion.")
         return 1
     
     if args.stl_dir and not args.step_file:
@@ -1671,6 +1814,7 @@ EXAMPLES:
             use_hierarchy=not args.flat,
             check_overlaps=args.check_overlaps,
             center_origin=args.center_origin,
+            approximate_open_shells=args.approximate_open_shells,
         )
     
     return 0

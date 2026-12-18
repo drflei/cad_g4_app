@@ -135,6 +135,12 @@ STEP hierarchy mode preserves nested assemblies, repeated components and their
 placements, with tessellated parts. Conversion errors are reported rather than
 silently flattening the geometry; use `--flat` to explicitly request a single mesh.
 
+For STEP parts containing standalone shells, `--approximate-open-shells` attempts
+to close them and falls back to a convex hull when needed. This is opt-in because
+hulls can fill holes or change dimensions and produce overlapping geometry. The
+log identifies approximated and skipped shells; standalone faces are skipped.
+Inspect the resulting geometry before using it for simulation.
+
 STL+STEP mode uses STL coordinates as exported, not STEP placements. Unmatched
 STL names are included with a warning; optional centering shifts all meshes together.
 
@@ -158,6 +164,9 @@ python cad_g4_conv.py --step-file detector.STEP --check-overlaps
 
 # 5. Flat mode (robust fallback)
 python cad_g4_conv.py --step-file complex.STEP --flat
+
+# Approximate open STEP shells when exact geometry cannot be recovered
+python cad_g4_conv.py --step-file complex.STEP --approximate-open-shells
 
 # 6. Center geometry at world origin
 python cad_g4_conv.py --step-file detector.STEP --center-origin
